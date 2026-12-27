@@ -22,6 +22,7 @@
  * @license   http://www.gnu.org/copyleft/gpl.html GNU GPL v3 or later
  */
 
+$string['bankreferencefailed'] = 'Could not link quiz slot {$a} to the blueprint question bank. Course creation was cancelled.';
 $string['blueprintcategory'] = 'Blueprint category';
 $string['blueprintcourse'] = 'Blueprint course';
 $string['blueprints:createfromblueprint'] = 'Create courses from blueprints';

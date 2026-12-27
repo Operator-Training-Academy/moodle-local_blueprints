@@ -188,6 +188,107 @@ function local_blueprints_restore_enrolment_methods($plan): void {
     }
 }
 
+/** Keep quizzes in the clone, but leave Moodle 5 question banks in the blueprint. */
+function local_blueprints_share_question_banks(base_plan $plan): void {
+    $activities = $plan->get_setting('activities');
+    if ($activities->get_status() === base_setting::NOT_LOCKED) {
+        $activities->set_value(true);
+    }
+    foreach ($plan->get_settings() as $setting) {
+        if (preg_match('/^qbank_\d+_included$/', $setting->get_name()) &&
+                $setting->get_status() === base_setting::NOT_LOCKED) {
+            $setting->set_value(false);
+        }
+    }
+}
+
+/** Index quiz references by course module and slot number, which survives a full quiz restore. */
+function local_blueprints_quiz_references(int $courseid): array {
+    global $DB;
+
+    $rows = $DB->get_records_sql(
+        "SELECT s.id, cm.id AS cmid, s.slot, r.id AS fixedid, r.questionbankentryid, r.version,
+                cat.contextid AS fixedcontext, sr.id AS randomid, sr.questionscontextid, sr.filtercondition
+           FROM {course_modules} cm
+           JOIN {modules} m ON m.id = cm.module AND m.name = 'quiz'
+           JOIN {context} ctx ON ctx.instanceid = cm.id AND ctx.contextlevel = :level
+           JOIN {quiz_slots} s ON s.quizid = cm.instance
+      LEFT JOIN {question_references} r ON r.itemid = s.id AND r.usingcontextid = ctx.id
+                AND r.component = 'mod_quiz' AND r.questionarea = 'slot'
+      LEFT JOIN {question_bank_entries} e ON e.id = r.questionbankentryid
+      LEFT JOIN {question_categories} cat ON cat.id = e.questioncategoryid
+      LEFT JOIN {question_set_references} sr ON sr.itemid = s.id AND sr.usingcontextid = ctx.id
+                AND sr.component = 'mod_quiz' AND sr.questionarea = 'slot'
+          WHERE cm.course = :course AND cm.deletioninprogress = 0",
+        ['level' => CONTEXT_MODULE, 'course' => $courseid]
+    );
+    $refs = [];
+    foreach ($rows as $row) {
+        $refs[$row->cmid][$row->slot] = $row;
+    }
+    return $refs;
+}
+
+/** Restore exact master-bank selections while retaining the new quiz's own slots and usage context. */
+function local_blueprints_preserve_quiz_banks(int $blueprintid, int $courseid, restore_plan $plan): void {
+    global $DB;
+
+    $banks = $DB->get_fieldset_sql(
+        "SELECT ctx.id
+           FROM {course_modules} cm
+           JOIN {modules} m ON m.id = cm.module AND m.name = 'qbank'
+           JOIN {context} ctx ON ctx.instanceid = cm.id AND ctx.contextlevel = :level
+          WHERE cm.course = :course AND cm.deletioninprogress = 0",
+        ['level' => CONTEXT_MODULE, 'course' => $blueprintid]
+    );
+    if (!$banks) {
+        return;
+    }
+    $banks = array_flip($banks);
+    $quizmap = [];
+    foreach ($plan->get_tasks() as $task) {
+        if ($task instanceof restore_activity_task && $task->get_modulename() === 'quiz') {
+            $quizmap[$task->get_old_moduleid()] = $task->get_moduleid();
+        }
+    }
+
+    $copies = local_blueprints_quiz_references($courseid);
+    foreach (local_blueprints_quiz_references($blueprintid) as $cmid => $slots) {
+        foreach ($slots as $slot => $source) {
+            if (isset($banks[$source->questionscontextid])) {
+                $table = 'question_set_references';
+                $idfield = 'randomid';
+                $fields = ['questionscontextid', 'filtercondition'];
+            } else if (isset($banks[$source->fixedcontext])) {
+                $table = 'question_references';
+                $idfield = 'fixedid';
+                $fields = ['questionbankentryid', 'version'];
+            } else {
+                // Private quiz questions and external banks follow Moodle's normal restore rules.
+                continue;
+            }
+
+            $copy = $copies[$quizmap[$cmid] ?? 0][$slot] ?? null;
+            if (empty($copy->$idfield)) {
+                throw new moodle_exception('bankreferencefailed', 'local_blueprints', '', $slot);
+            }
+            $expected = ['id' => $copy->$idfield];
+            $changed = false;
+            foreach ($fields as $field) {
+                $expected[$field] = $source->$field;
+                $changed = $changed || $copy->$field !== $source->$field;
+            }
+            if ($changed) {
+                $DB->update_record($table, (object)$expected);
+                $actual = $DB->get_record($table, ['id' => $expected['id']], implode(',', array_keys($expected)));
+                if (!$actual || (array)$actual !== $expected) {
+                    throw new moodle_exception('bankreferencefailed', 'local_blueprints', '', $slot);
+                }
+            }
+        }
+    }
+}
+
 function local_blueprints_restore_precheck_message(array $results): string {
     $messages = [];
 
@@ -286,6 +387,7 @@ function local_blueprints_clone_course(
         $backupid = $backup->get_backupid();
         $backupbasepath = $backup->get_plan()->get_basepath();
         local_blueprints_disable_user_data_settings($backup->get_plan());
+        local_blueprints_share_question_banks($backup->get_plan());
         $backup->execute_plan();
         $backupresults = $backup->get_results();
         $backupfile = $backupresults['backup_destination'];
@@ -307,6 +409,7 @@ function local_blueprints_clone_course(
             backup::TARGET_NEW_COURSE
         );
         local_blueprints_disable_user_data_settings($restore->get_plan());
+        local_blueprints_share_question_banks($restore->get_plan());
         local_blueprints_restore_enrolment_methods($restore->get_plan());
 
         $precheck = $restore->execute_precheck();
@@ -323,8 +426,12 @@ function local_blueprints_clone_course(
             }
         }
 
-        $restore->execute_plan();
-        $restore->destroy();
+        try {
+            $restore->execute_plan();
+            local_blueprints_preserve_quiz_banks($blueprintid, $newcourseid, $restore->get_plan());
+        } finally {
+            $restore->destroy();
+        }
         if ($regeneratequizpasswords) {
             local_blueprints_replace_quiz_passwords($newcourseid);
         }

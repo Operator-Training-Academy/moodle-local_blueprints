@@ -63,6 +63,8 @@ This capability controls access to the blueprint browser and the clone operation
 
 ## How It Works
 
+On Moodle 5+, quizzes in new clones use the blueprint’s original question banks. Random slots retain their category and filters, and fixed slots retain their question and version selection. Edit shared questions in the blueprint bank with the appropriate Moodle permissions. Keep that bank available for courses that depend on it. Existing clones are not updated.
+
 Under the hood, Blueprints uses Moodle's built-in backup and restore system:
 
 1. The blueprint course is backed up and restored non-interactively using the site admin's privileges.
